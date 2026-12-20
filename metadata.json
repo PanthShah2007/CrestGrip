@@ -1,0 +1,6 @@
+{
+  "name": "CrestGrip",
+  "description": "Real-time hand gesture controlled 2D physics hill climb racing game with Express and MongoDB leaderboard support, built by Panth Shah.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
