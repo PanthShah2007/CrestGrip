@@ -98,6 +98,7 @@ export class HillClimbEngine {
   private bestAirTime = 0;
   private currentAirTime = 0;
   private airAngleAccum = 0;
+  private flipGroundedGrace = 0;
   private wasAirborne = false;
   private emptyFuelTimer = 0;
   private neckHitTimer = 0;
@@ -209,6 +210,7 @@ export class HillClimbEngine {
     this.bestAirTime = 0;
     this.currentAirTime = 0;
     this.airAngleAccum = 0;
+    this.flipGroundedGrace = 0;
     this.wasAirborne = false;
     this.emptyFuelTimer = 0;
     this.neckHitTimer = 0;
@@ -627,7 +629,6 @@ export class HillClimbEngine {
         if (activeGas) torque -= airTorque * 1.18;
         else if (activeBrake) torque += airTorque * 1.18;
         this.currentAirTime += sdt;
-        this.airAngleAccum += this.omega * sdt;
         this.wasAirborne = true;
       } else {
         // One-wheel crest launch pop helps initiate crisp flips right off jumps
@@ -640,7 +641,6 @@ export class HillClimbEngine {
         }
         this.wasAirborne = false;
         this.currentAirTime = 0;
-        this.airAngleAccum = 0;
       }
 
       forceX -= this.vx * 0.28 * mass;
@@ -653,9 +653,42 @@ export class HillClimbEngine {
       this.omega = Math.max(-10.8, Math.min(10.8, this.omega));
       this.omega *= Math.pow(groundedCount > 0 ? 0.24 : 0.95, sdt);
 
+      const prevAngle = this.angle;
       this.x += this.vx * sdt;
       this.y += this.vy * sdt;
       this.angle += this.omega * sdt;
+
+      // Track flips using actual angle delta inside the substep so touchdown never wipes a completed flip
+      const angleDelta = this.angle - prevAngle;
+      const absNormAngle = Math.abs(this.normalizeAngle(this.angle));
+      const inFlipWindow =
+        groundedCount === 0 ||
+        absNormAngle > 0.85 ||
+        (groundedCount === 1 && (absNormAngle > 0.48 || Math.abs(this.airAngleAccum) > 0.22));
+
+      if (inFlipWindow) {
+        this.flipGroundedGrace = 0;
+        this.airAngleAccum += angleDelta;
+      } else if (groundedCount === 2 && absNormAngle < 0.72) {
+        // Catch flips that complete right as both wheels settle upright
+        if (Math.abs(this.airAngleAccum) >= Math.PI * 1.52) {
+          this.awardFlip(this.airAngleAccum < 0);
+          this.airAngleAccum = 0;
+          this.flipGroundedGrace = 0;
+        } else {
+          this.flipGroundedGrace += sdt;
+          if (this.flipGroundedGrace >= 0.22) {
+            this.airAngleAccum = 0;
+          }
+        }
+      }
+
+      // Immediately award full mid-air flips (supports rapid multi-flips too!)
+      while (Math.abs(this.airAngleAccum) >= Math.PI * 1.72) {
+        const isBackflip = this.airAngleAccum < 0;
+        this.airAngleAccum += isBackflip ? Math.PI * 2 : -Math.PI * 2;
+        this.awardFlip(isBackflip);
+      }
 
       if (this.x < 45) {
         this.x = 45;
@@ -703,18 +736,7 @@ export class HillClimbEngine {
       this.syncWheelPositions();
     }
 
-    // Flips bonus: always +15 coins!
-    if (Math.abs(this.airAngleAccum) >= Math.PI * 1.85) {
-      const isBackflip = this.airAngleAccum < 0;
-      this.airAngleAccum += isBackflip ? Math.PI * 2 : -Math.PI * 2;
-      this.flips += 1;
-      const bonus = 15;
-      this.coinsThisRun += bonus;
-      this.boost = Math.min(100, this.boost + 35);
-      this.spawnCallout(isBackflip ? 'BACKFLIP!' : 'FRONTFLIP!', '+15 coins', '#F59E0B');
-      this.spawnConfetti(this.x, this.y - 30, 18);
-      soundEngine.playFlip();
-    }
+    // Flips are awarded directly inside the physics substep loop via awardFlip()
 
     // Driver head bob
     const headBaseX = this.x + this.vehicle.driverOffsetX * cos - this.vehicle.driverOffsetY * sin;
@@ -800,6 +822,16 @@ export class HillClimbEngine {
     this.camZoom += (targetZoom - this.camZoom) * Math.min(1, dt * 3.0);
 
     return this.getHudSnapshot();
+  }
+
+  private awardFlip(isBackflip: boolean) {
+    this.flips += 1;
+    const bonus = 15;
+    this.coinsThisRun += bonus;
+    this.boost = Math.min(100, this.boost + 35);
+    this.spawnCallout(isBackflip ? 'BACKFLIP!' : 'FRONTFLIP!', '+15 coins', '#F59E0B');
+    this.spawnConfetti(this.x, this.y - 30, 18);
+    soundEngine.playFlip();
   }
 
   private handleLanding() {
