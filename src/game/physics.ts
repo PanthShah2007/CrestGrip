@@ -100,6 +100,8 @@ export class HillClimbEngine {
   private airAngleAccum = 0;
   private flipGroundedGrace = 0;
   private wasAirborne = false;
+  private brakeRamp = 0;
+  private stoppedBrakeTimer = 0;
   private emptyFuelTimer = 0;
   private neckHitTimer = 0;
   private gameOverReason: GameOverReason = null;
@@ -212,6 +214,8 @@ export class HillClimbEngine {
     this.airAngleAccum = 0;
     this.flipGroundedGrace = 0;
     this.wasAirborne = false;
+    this.brakeRamp = 0;
+    this.stoppedBrakeTimer = 0;
     this.emptyFuelTimer = 0;
     this.neckHitTimer = 0;
     this.gameOverReason = null;
@@ -500,6 +504,19 @@ export class HillClimbEngine {
     this.lastBrake = activeBrake;
     this.lastBoost = activeBoost;
 
+    if (activeBrake) {
+      // Smoothly ramp brake pressure over ~0.22s so braking never feels instantaneous
+      this.brakeRamp = Math.min(1, Math.max(0.22, this.brakeRamp + dt * 3.6));
+      if (Math.abs(this.vx) < 28) {
+        this.stoppedBrakeTimer += dt;
+      } else {
+        this.stoppedBrakeTimer = 0;
+      }
+    } else {
+      this.brakeRamp = Math.max(0, this.brakeRamp - dt * 5.0);
+      this.stoppedBrakeTimer = 0;
+    }
+
     if (hasFuel) {
       const throttleMult = activeGas ? 1.25 : activeBrake ? 0.9 : 0.55;
       const boostMult = activeBoost ? 1.4 : 0;
@@ -587,11 +604,22 @@ export class HillClimbEngine {
             driveForce = this.vehicle.engineTorque * wheelShare * grip * speedFactor;
             if (wi === 0) torque -= this.vehicle.engineTorque * 0.08 * c;
           } else if (activeBrake) {
-            driveForce =
-              vt > 25
-                ? -this.vehicle.engineTorque * 0.72 * grip
-                : -this.vehicle.engineTorque * 0.48 * grip;
-            if (wi === 1) torque += this.vehicle.engineTorque * 0.07 * c;
+            if (vt > 12) {
+              // Progressive wheel-split braking (never slams past zero into sudden reverse)
+              const brakeShare = wi === 1 ? 0.56 : 0.44;
+              const maxBrake = this.vehicle.engineTorque * 0.62 * grip * this.brakeRamp * brakeShare;
+              const proportional = vt * 2.2 * mass * brakeShare;
+              driveForce = -Math.min(maxBrake, proportional);
+              if (wi === 1) torque += this.vehicle.engineTorque * 0.025 * c * this.brakeRamp;
+            } else if (this.stoppedBrakeTimer < 0.5) {
+              // Hold vehicle cleanly at rest before reverse engages
+              driveForce = -vt * 3.6 * grip;
+            } else {
+              // Controlled, capped gentle reverse only after holding brake while stopped
+              const revShare = wi === 0 ? 0.55 : 0.45;
+              const revSpeedFactor = Math.max(0, 1 - Math.abs(Math.min(0, vt)) / 145);
+              driveForce = -this.vehicle.engineTorque * 0.34 * revShare * grip * revSpeedFactor;
+            }
           } else {
             driveForce = -vt * 0.85 * grip;
           }

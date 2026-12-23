@@ -24,11 +24,44 @@ const HAND_CONNECTIONS: Array<[number, number]> = [
   [0, 17],
 ];
 
+// Keep the active gesture alive briefly across dropped frames (e.g., rapid fist close)
+const MISSED_FRAME_GRACE_MS = 320;
+const HISTORY_SIZE = 5;
+
 function dist(a: NormalizedLandmark, b: NormalizedLandmark): number {
   return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
-function classifyHand(landmarks: NormalizedLandmark[]): {
+function isFingerExtended(
+  tip: NormalizedLandmark,
+  pip: NormalizedLandmark,
+  mcp: NormalizedLandmark,
+  wrist: NormalizedLandmark
+): boolean {
+  const tipToWrist = dist(tip, wrist);
+  const pipToWrist = dist(pip, wrist);
+  const tipToMcp = dist(tip, mcp);
+  const pipToMcp = dist(pip, mcp);
+  return tipToWrist > pipToWrist * 1.18 && tipToMcp > pipToMcp * 1.24;
+}
+
+function isFingerCurled(
+  tip: NormalizedLandmark,
+  pip: NormalizedLandmark,
+  mcp: NormalizedLandmark,
+  wrist: NormalizedLandmark,
+  palmSize: number
+): boolean {
+  const tipToWrist = dist(tip, wrist);
+  const pipToWrist = dist(pip, wrist);
+  const tipToMcp = dist(tip, mcp);
+  return tipToWrist < pipToWrist * 1.12 || tipToMcp < palmSize * 0.56;
+}
+
+function classifyHand(
+  landmarks: NormalizedLandmark[],
+  prevAction: GestureAction
+): {
   action: GestureAction;
   fingerCount: number;
   tilt: number;
@@ -37,48 +70,90 @@ function classifyHand(landmarks: NormalizedLandmark[]): {
   const wrist = landmarks[0];
   const indexMcp = landmarks[5];
   const middleMcp = landmarks[9];
+  const ringMcp = landmarks[13];
   const pinkyMcp = landmarks[17];
 
   const palmSize = Math.max(0.05, dist(wrist, middleMcp));
 
-  // Generous scale-invariant finger extension checks (tip-to-wrist vs PIP-to-wrist)
-  const indexExt = dist(landmarks[8], wrist) > dist(landmarks[6], wrist) * 1.07;
-  const middleExt = dist(landmarks[12], wrist) > dist(landmarks[10], wrist) * 1.07;
-  const ringExt = dist(landmarks[16], wrist) > dist(landmarks[14], wrist) * 1.07;
-  const pinkyExt = dist(landmarks[20], wrist) > dist(landmarks[18], wrist) * 1.06;
-  const thumbExt =
-    dist(landmarks[4], pinkyMcp) > dist(landmarks[3], pinkyMcp) * 1.08 &&
-    dist(landmarks[4], indexMcp) > palmSize * 0.36;
+  const indexExt = isFingerExtended(landmarks[8], landmarks[6], indexMcp, wrist);
+  const middleExt = isFingerExtended(landmarks[12], landmarks[10], middleMcp, wrist);
+  const ringExt = isFingerExtended(landmarks[16], landmarks[14], ringMcp, wrist);
+  const pinkyExt = isFingerExtended(landmarks[20], landmarks[18], pinkyMcp, wrist);
 
-  const fingerCount =
-    (thumbExt ? 1 : 0) +
+  const indexCurled = isFingerCurled(landmarks[8], landmarks[6], indexMcp, wrist, palmSize);
+  const middleCurled = isFingerCurled(landmarks[12], landmarks[10], middleMcp, wrist, palmSize);
+  const ringCurled = isFingerCurled(landmarks[16], landmarks[14], ringMcp, wrist, palmSize);
+  const pinkyCurled = isFingerCurled(landmarks[20], landmarks[18], pinkyMcp, wrist, palmSize);
+
+  // Stricter thumb check so a thumb resting on/beside a closed fist is never misread as GAS
+  const thumbExt =
+    dist(landmarks[4], pinkyMcp) > dist(landmarks[3], pinkyMcp) * 1.15 &&
+    dist(landmarks[4], indexMcp) > palmSize * 0.54;
+
+  const extMain =
     (indexExt ? 1 : 0) +
     (middleExt ? 1 : 0) +
     (ringExt ? 1 : 0) +
     (pinkyExt ? 1 : 0);
 
-  // Hand roll angle from wrist to middle MCP (mirrored video)
+  const curledMain =
+    (indexCurled ? 1 : 0) +
+    (middleCurled ? 1 : 0) +
+    (ringCurled ? 1 : 0) +
+    (pinkyCurled ? 1 : 0);
+
+  const fingerCount = extMain + (thumbExt ? 1 : 0);
+
+  // Hand roll angle from wrist to middle MCP (mirrored video) with generous neutral deadzone
   const dx = -(middleMcp.x - wrist.x);
   const dy = -(middleMcp.y - wrist.y);
   const rawAngle = Math.atan2(dx, dy);
-  const tilt = Math.max(-1, Math.min(1, rawAngle / 0.62));
+  const deadzone = 0.24; // ~14 deg upright tolerance so car drives smoothly flat
+  let tilt = 0;
+  if (Math.abs(rawAngle) > deadzone) {
+    const sign = Math.sign(rawAngle);
+    tilt = sign * Math.min(1, (Math.abs(rawAngle) - deadzone) / 0.52);
+  }
 
-  // Peace / Victory Sign -> Turbo Boost (index + middle up, ring + pinky curled)
+  // 1) Peace / Victory Sign -> Turbo Boost (index + middle clearly up, ring + pinky down)
   if (indexExt && middleExt && !ringExt && !pinkyExt) {
     return { action: 'BOOST', fingerCount, tilt, label: 'Turbo Boost' };
   }
 
-  // Open Palm -> Gas / Accelerate (3+ fingers extended so slightly angled palms still drive!)
-  if (fingerCount >= 3 || (indexExt && middleExt && ringExt)) {
-    return { action: 'GAS', fingerCount, tilt, label: 'Gas Pedal' };
-  }
-
-  // Closed Fist -> Brake / Reverse
-  if (fingerCount <= 1 && !indexExt && !middleExt) {
+  // 2) Closed Fist -> Brake / Reverse (checked BEFORE Gas so fists lock reliably!)
+  // If already braking, allow slightly looser hysteresis so a minor finger wobble never cuts the brake short.
+  const isFist =
+    extMain === 0 ||
+    (curledMain >= 3 && !indexExt && !middleExt) ||
+    (prevAction === 'BRAKE' && extMain <= 1 && curledMain >= 2);
+  if (isFist) {
     return { action: 'BRAKE', fingerCount, tilt, label: 'Brake / Reverse' };
   }
 
+  // 3) Open Palm -> Gas / Accelerate (requires clearly open palm, not a relaxed hand)
+  const isOpenPalm =
+    extMain >= 4 ||
+    (extMain === 3 && thumbExt) ||
+    (prevAction === 'GAS' && extMain >= 3);
+  if (isOpenPalm) {
+    return { action: 'GAS', fingerCount, tilt, label: 'Gas Pedal' };
+  }
+
+  // 4) Casual / transitional hand -> Coast (prevents unintended continuous driving!)
   return { action: 'IDLE', fingerCount, tilt, label: 'Coast' };
+}
+
+function getActionLabel(action: GestureAction): string {
+  switch (action) {
+    case 'GAS':
+      return 'Gas Pedal';
+    case 'BRAKE':
+      return 'Brake / Reverse';
+    case 'BOOST':
+      return 'Turbo Boost';
+    default:
+      return 'Coast';
+  }
 }
 
 async function createLandmarkerWithFallback(): Promise<{
@@ -97,9 +172,9 @@ async function createLandmarkerWithFallback(): Promise<{
       baseOptions: { modelAssetPath, delegate: 'GPU' },
       runningMode: 'VIDEO',
       numHands: 1,
-      minHandDetectionConfidence: 0.45,
-      minHandPresenceConfidence: 0.45,
-      minTrackingConfidence: 0.45,
+      minHandDetectionConfidence: 0.55,
+      minHandPresenceConfidence: 0.55,
+      minTrackingConfidence: 0.5,
     });
     return { landmarker, delegate: 'GPU' };
   } catch {
@@ -107,9 +182,9 @@ async function createLandmarkerWithFallback(): Promise<{
       baseOptions: { modelAssetPath, delegate: 'CPU' },
       runningMode: 'VIDEO',
       numHands: 1,
-      minHandDetectionConfidence: 0.45,
-      minHandPresenceConfidence: 0.45,
-      minTrackingConfidence: 0.45,
+      minHandDetectionConfidence: 0.55,
+      minHandPresenceConfidence: 0.55,
+      minTrackingConfidence: 0.5,
     });
     return { landmarker, delegate: 'CPU' };
   }
@@ -123,6 +198,9 @@ export function useHandGesture() {
   const rafRef = useRef<number | null>(null);
   const lastVideoTimeRef = useRef<number>(-1);
   const historyRef = useRef<GestureAction[]>([]);
+  const lastActionRef = useRef<GestureAction>('IDLE');
+  const lastSeenMsRef = useRef<number>(0);
+  const smoothedTiltRef = useRef<number>(0);
 
   const liveRef = useRef<{
     action: GestureAction;
@@ -162,6 +240,9 @@ export function useHandGesture() {
       ctx?.clearRect(0, 0, overlayRef.current.width, overlayRef.current.height);
     }
     historyRef.current = [];
+    lastActionRef.current = 'IDLE';
+    lastSeenMsRef.current = 0;
+    smoothedTiltRef.current = 0;
     liveRef.current = { action: 'IDLE', tilt: 0, handDetected: false };
     setState((prev) => ({
       ...prev,
@@ -288,15 +369,18 @@ export function useHandGesture() {
 
         if (v.readyState >= 2 && v.currentTime !== lastVideoTimeRef.current) {
           lastVideoTimeRef.current = v.currentTime;
+          const nowMs = performance.now();
           try {
-            const result = lm.detectForVideo(v, performance.now());
+            const result = lm.detectForVideo(v, nowMs);
             if (result.landmarks && result.landmarks.length > 0) {
               const hand = result.landmarks[0];
-              const classified = classifyHand(hand);
+              const classified = classifyHand(hand, lastActionRef.current);
+              lastSeenMsRef.current = nowMs;
 
+              // Rolling majority vote with hysteresis so gas/brake stay steady without flickering
               const hist = historyRef.current;
               hist.push(classified.action);
-              if (hist.length > 3) hist.shift();
+              if (hist.length > HISTORY_SIZE) hist.shift();
 
               const counts: Record<GestureAction, number> = {
                 IDLE: 0,
@@ -305,18 +389,34 @@ export function useHandGesture() {
                 BOOST: 0,
               };
               for (let i = 0; i < hist.length; i++) counts[hist[i]]++;
-              let smoothed: GestureAction = classified.action;
+
+              let candidate: GestureAction = lastActionRef.current;
               let maxVotes = 0;
               (Object.keys(counts) as GestureAction[]).forEach((k) => {
                 if (counts[k] > maxVotes) {
                   maxVotes = counts[k];
-                  smoothed = k;
+                  candidate = k;
                 }
               });
 
+              // Require clear 3/5 consensus to switch so neither gas nor brake flickers or stutters
+              const requiredVotes = Math.min(3, hist.length);
+              const smoothed: GestureAction =
+                candidate !== lastActionRef.current && maxVotes >= requiredVotes
+                  ? candidate
+                  : hist.length < 2
+                    ? classified.action
+                    : lastActionRef.current;
+
+              lastActionRef.current = smoothed;
+
+              // Smooth tilt to eliminate micro-jitter on flat roads
+              const smoothTilt = smoothedTiltRef.current * 0.72 + classified.tilt * 0.28;
+              smoothedTiltRef.current = Math.abs(smoothTilt) < 0.03 ? 0 : smoothTilt;
+
               liveRef.current = {
                 action: smoothed,
-                tilt: classified.tilt,
+                tilt: smoothedTiltRef.current,
                 handDetected: true,
               };
 
@@ -324,14 +424,6 @@ export function useHandGesture() {
 
               uiUpdateCounter++;
               if (uiUpdateCounter % 3 === 0) {
-                const label =
-                  smoothed === 'GAS'
-                    ? 'Gas Pedal'
-                    : smoothed === 'BRAKE'
-                      ? 'Brake / Reverse'
-                      : smoothed === 'BOOST'
-                        ? 'Turbo Boost'
-                        : 'Coast';
                 setState((prev) => ({
                   ...prev,
                   status: 'active',
@@ -339,24 +431,32 @@ export function useHandGesture() {
                   action: smoothed,
                   fingerCount: classified.fingerCount,
                   handDetected: true,
-                  tilt: classified.tilt,
-                  gestureLabel: label,
+                  tilt: smoothedTiltRef.current,
+                  gestureLabel: getActionLabel(smoothed),
                 }));
               }
             } else {
-              liveRef.current = { action: 'IDLE', tilt: 0, handDetected: false };
-              historyRef.current = [];
-              drawOverlay(null, 'IDLE');
-              uiUpdateCounter++;
-              if (uiUpdateCounter % 5 === 0) {
-                setState((prev) => ({
-                  ...prev,
-                  handDetected: false,
-                  action: 'IDLE',
-                  fingerCount: 0,
-                  tilt: 0,
-                  gestureLabel: 'Show your hand',
-                }));
+              // Hold the last gesture briefly across transient dropped frames so brakes never stutter
+              const elapsedSinceSeen = nowMs - lastSeenMsRef.current;
+              if (lastSeenMsRef.current > 0 && elapsedSinceSeen < MISSED_FRAME_GRACE_MS) {
+                drawOverlay(null, lastActionRef.current);
+              } else {
+                lastActionRef.current = 'IDLE';
+                smoothedTiltRef.current = 0;
+                historyRef.current = [];
+                liveRef.current = { action: 'IDLE', tilt: 0, handDetected: false };
+                drawOverlay(null, 'IDLE');
+                uiUpdateCounter++;
+                if (uiUpdateCounter % 4 === 0) {
+                  setState((prev) => ({
+                    ...prev,
+                    handDetected: false,
+                    action: 'IDLE',
+                    fingerCount: 0,
+                    tilt: 0,
+                    gestureLabel: 'Show your hand',
+                  }));
+                }
               }
             }
           } catch {
